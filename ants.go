@@ -1,0 +1,482 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"sort"
+)
+
+// The second job: a colony living in a potted plant. Take their sugar, and they
+// will follow it anywhere, such as into a jar.
+const (
+	colony     = 16
+	enough     = 12 // in the jar before the lid can go on
+	antTall    = 0.3
+	antStep    = 0.3
+	antSpeed   = 3.08
+	carryWalk  = 3.0
+	losesYou   = 9   // how many cells behind an ant gives up
+	worries    = 6   // and when it is close to that
+	notices    = 3.0 // how near sugar has to pass for an ant to join in
+	nipReach   = 0.5
+	crumbCount = 3
+	crumbFeeds = 7.0 // ant-seconds
+	homeward   = 1.5 // how fast they carry a lump back
+)
+
+type SugarAt int
+
+const (
+	InPile SugarAt = iota
+	Held
+	Loose // the ants have it
+)
+
+var (
+	pile     = vec{45.5, 14.5, 0}
+	rampFoot = vec{20.5, 13.9, 0}
+	jarMouth = vec{10.2, 36.5, 0}
+	jarBack  = vec{4.5, 36.5, 0}
+)
+
+type Ant struct {
+	At      vec
+	Heading float64
+	Step    float64
+	Jarred  bool
+	Follows bool // it is after the lump you took
+	ToJar   bool // it followed you in, and can smell the sugar in there
+	Behind  int  // cells between it and the lump
+	Dazed   float64
+	pace    float64
+	ox, oy  float64 // where in a cell it likes to walk, so they don't all overlap
+	goal    vec
+	idle    float64
+}
+
+type Crumb struct {
+	At   vec
+	Left float64
+}
+
+type Ants struct {
+	All     []Ant
+	Sugar   SugarAt
+	At      vec // the lump, when loose
+	Hold    float64
+	Crumbs  int
+	Dropped []Crumb
+	Baited  bool  // there is sugar in the jar
+	field   []int // to the sugar
+	home    []int
+	jar     []int
+	refresh float64
+	nips    int
+	heldFor float64
+	waiting int // were still going into the jar a moment ago
+}
+
+func (g *Game) newColony() *Ants {
+	a := &Ants{Hold: 1, home: g.H.antField(pile), jar: g.H.antField(jarBack)}
+	for i := 0; i < colony; i++ {
+		t := float64(i) * 2.4
+		at := vec{pile.x - 1 + math.Cos(t)*(0.6+float64(i)*0.13), pile.y + math.Sin(t)*(0.6+float64(i)*0.13), 0}
+		if a.home[g.H.index(at)] < 0 {
+			at = vec{pile.x - 1, pile.y, 0}
+		}
+		at.z = g.H.Over(at.x, at.y).Floor
+		a.All = append(a.All, Ant{At: at, Heading: t, pace: 0.58 + 0.48*float64(i*7%colony)/(colony-1), // some are quick, some are slow
+
+			ox: g.rng.Float64()*0.6 - 0.3, oy: g.rng.Float64()*0.6 - 0.3, goal: at})
+	}
+	return a
+}
+
+func (h *House) index(p vec) int { return int(p.y)*houseW + int(p.x) }
+
+// walkable reports whether something low could step from one cell to the next.
+func walkable(from, to *Cell, tall float64) bool {
+	return math.Abs(to.Floor-from.Floor) <= antStep && to.fits(to.Floor, tall, antStep)
+}
+
+// antField measures the way to a place for anything that walks but can't jump.
+func (h *House) antField(to vec) []int {
+	far := make([]int, len(h.Cells))
+	for i := range far {
+		far[i] = -1
+	}
+	x, y := int(to.x), int(to.y)
+	far[y*houseW+x] = 0
+	for queue := [][2]int{{x, y}}; len(queue) > 0; queue = queue[1:] {
+		at := queue[0]
+		for _, d := range around {
+			nx, ny := at[0]+d[0], at[1]+d[1]
+			if walkable(h.At(nx, ny), h.At(at[0], at[1]), 0.6) && !h.At(nx, ny).Solid && far[ny*houseW+nx] < 0 {
+				far[ny*houseW+nx] = far[at[1]*houseW+at[0]] + 1
+				queue = append(queue, [2]int{nx, ny})
+			}
+		}
+	}
+	return far
+}
+
+func flat(a, b vec) float64 { return math.Hypot(a.x-b.x, a.y-b.y) }
+
+// source is where the smell of sugar is coming from, if it is on the move.
+func (g *Game) source() (vec, bool) {
+	a := g.Ants
+	switch {
+	case a.Sugar == Held:
+		return g.At, true
+	case a.Sugar == Loose:
+		return a.At, true
+	}
+	return vec{}, false
+}
+
+func (g *Game) inJar() bool { return g.H.Over(g.At.x, g.At.y).Ch == 'j' }
+
+func (a *Ants) jarred() (n int) {
+	for i := range a.All {
+		if a.All[i].Jarred {
+			n++
+		}
+	}
+	return n
+}
+
+func (a *Ants) following() (n int) {
+	for i := range a.All {
+		if a.All[i].Follows {
+			n++
+		}
+	}
+	return n
+}
+
+// entering is how many are on their way into the jar by themselves.
+func (a *Ants) entering() (n int) {
+	for i := range a.All {
+		if a.All[i].ToJar && !a.All[i].Jarred {
+			n++
+		}
+	}
+	return n
+}
+
+// trail is how far behind each follower is, nearest first.
+func (a *Ants) trail() (behind []int) {
+	for i := range a.All {
+		if a.All[i].Follows {
+			behind = append(behind, a.All[i].Behind)
+		}
+	}
+	sort.Ints(behind)
+	return behind
+}
+
+func (a *Ants) straggling() bool {
+	t := a.trail()
+	return len(t) > 0 && t[len(t)-1] >= worries
+}
+
+// grabbable reports whether there is a lump within reach.
+func (g *Game) grabbable() bool {
+	a := g.Ants
+	return g.small() && (a.Sugar == InPile && flat(g.At, pile) < 1.6 || a.Sugar == Loose && flat(g.At, a.At) < 1.3)
+}
+
+func (g *Game) canShut() bool {
+	return g.small() && g.Ants.Baited && g.Ants.Sugar == InPile && g.Ants.jarred() >= enough && !g.inJar() && flat(g.At, jarMouth) < 2.6
+}
+
+// actAnts is the space bar on this job. It reports whether it did anything.
+func (g *Game) actAnts() bool {
+	a := g.Ants
+	switch {
+	case g.canShut():
+		for y := 35; y <= 37; y++ {
+			*g.H.At(8, y) = Cell{Ch: 'J', Room: 1, Floor: 2.2}
+		}
+		g.finish()
+	case g.grabbable():
+		if a.Sugar == InPile {
+			a.Crumbs = crumbCount
+			g.say("RUN! Lead them to the jar", 3)
+		} else {
+			g.say("Got it back! Run!", 2)
+		}
+		a.Sugar, a.Hold, a.refresh, a.heldFor = Held, 1, 0, 0
+		for i := range a.All {
+			if flat(a.All[i].At, g.At) < 4 {
+				a.All[i].Dazed = 0.9
+			}
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+func (g *Game) crumble() {
+	a := g.Ants
+	switch {
+	case a.Sugar != Held:
+		g.say("You need some sugar for that", 1.5)
+	case a.Crumbs == 0:
+		g.say("No crumbs left", 1.5)
+	default:
+		a.Crumbs--
+		a.Dropped = append(a.Dropped, Crumb{vec{g.At.x, g.At.y, g.H.Over(g.At.x, g.At.y).Floor}, crumbFeeds})
+	}
+}
+
+func (g *Game) antsThink(dt float64) {
+	a := g.Ants
+	from, smell := g.source()
+	if a.refresh -= dt; a.refresh <= 0 && smell {
+		a.refresh = 0.15
+		// Somewhere they can't reach, they make for where you last could be.
+		f := g.H.antField(from)
+		reach := 0
+		for _, v := range f {
+			if v >= 0 {
+				reach++
+			}
+		}
+		if reach > 30 || a.field == nil {
+			a.field = f
+		}
+	}
+	a.nips = 0
+	a.heldFor += dt
+	for i := range a.All {
+		g.antThinks(&a.All[i], from, smell, dt)
+	}
+	left := a.Dropped[:0]
+	for _, c := range a.Dropped {
+		if c.Left > 0 {
+			left = append(left, c)
+		}
+	}
+	a.Dropped = left
+	if was := a.waiting; was > 0 && a.entering() == 0 {
+		if n := a.jarred(); n < enough {
+			g.say(fmt.Sprintf("%d in the jar. Go back for %d more", n, enough-n), 4)
+		} else {
+			g.say("That's enough. Shut the lid!", 4)
+		}
+	}
+	a.waiting = a.entering()
+
+	switch a.Sugar {
+	case Held:
+		if g.inJar() && g.At.x < 6 {
+			a.Sugar, a.Baited, a.refresh = InPile, true, 0
+			n := a.following()
+			for i := range a.All {
+				a.All[i].ToJar = a.All[i].ToJar || a.All[i].Follows
+				a.All[i].Follows = false
+			}
+			g.say(fmt.Sprintf("You brought %d. Get out of their way!", n), 4)
+			return
+		}
+		if a.nips == 0 {
+			a.Hold = min(1, a.Hold+0.3*dt)
+			return
+		}
+		if a.Hold -= (0.15 + 0.1*float64(min(5, a.nips))) * dt; a.Hold <= 0 {
+			a.Sugar, a.At, a.refresh = Loose, vec{g.At.x, g.At.y, g.H.Over(g.At.x, g.At.y).Floor}, 0
+			g.Falls++
+			g.Stun = 0.5
+			g.say("They've got the sugar! Grab it back", 3)
+		}
+	case Loose:
+		hands := 0
+		for i := range a.All {
+			if !a.All[i].Jarred && flat(a.All[i].At, a.At) < 1.2 {
+				hands++
+			}
+		}
+		if hands > 0 {
+			g.H.follow(&a.At, a.home, pile, 0, 0, homeward*dt)
+		}
+		if flat(a.At, pile) < 1 {
+			a.Sugar = InPile
+			for i := range a.All {
+				a.All[i].Follows = false
+			}
+			g.say("It is back in the pile. Try again", 3)
+		}
+	}
+}
+
+func (g *Game) antThinks(n *Ant, from vec, smell bool, dt float64) {
+	a := g.Ants
+	if n.Dazed > 0 {
+		n.Dazed -= dt
+		return
+	}
+	if n.Jarred { // milling about in there
+		if n.idle -= dt; n.idle < 0 {
+			n.idle = 0.5 + g.rng.Float64()
+			n.goal = vec{3.3 + g.rng.Float64()*2.6, 35.3 + g.rng.Float64()*2.4, 0}
+		}
+		n.toward(g.H, n.goal, 1.2*dt)
+		return
+	}
+	for i := range a.Dropped {
+		c := &a.Dropped[i]
+		if d := flat(c.At, n.At); c.Left > 0 && d < 2.5 && math.Abs(c.At.z-n.At.z) < 0.5 {
+			if c.Left -= dt * 0.2; d < 0.5 {
+				c.Left -= dt * 0.8
+			} else {
+				n.toward(g.H, c.At, antSpeed*n.pace*dt)
+			}
+			return
+		}
+	}
+	i := g.H.index(n.At)
+	was := n.At
+	if n.ToJar {
+		if g.H.Over(n.At.x, n.At.y).Ch == 'j' && n.At.x < 7.4 {
+			n.Jarred = true
+			return
+		}
+		g.H.follow(&n.At, a.jar, jarBack, n.ox, n.oy, antSpeed*n.pace*dt)
+		n.turn(was)
+		return
+	}
+	if !smell {
+		n.Follows = false
+	} else if a.field != nil && a.field[i] >= 0 {
+		d := flat(n.At, from)
+		n.Behind = a.field[i]
+		if d < notices && n.Behind <= 2*notices {
+			n.Follows = true
+		} else if n.Behind > losesYou {
+			n.Follows = false
+		}
+		switch {
+		case !n.Follows:
+		case a.Sugar == Held && d < nipReach:
+			if g.At.z-n.At.z < 0.3 {
+				a.nips++
+			}
+			return
+		case a.Sugar == Loose && d < 0.6:
+			return
+		case d < 1.2:
+			n.toward(g.H, from, antSpeed*n.pace*dt)
+			return
+		default:
+			g.H.follow(&n.At, a.field, from, n.ox, n.oy, antSpeed*n.pace*dt)
+			n.turn(was)
+			return
+		}
+	}
+	// Nothing to chase: potter about at home, or go back there.
+	if a.home[i] > 4 {
+		g.H.follow(&n.At, a.home, pile, n.ox, n.oy, antSpeed*0.7*dt)
+		n.turn(was)
+		return
+	}
+	if n.idle -= dt; n.idle < 0 {
+		n.idle = 0.6 + g.rng.Float64()*2
+		t := g.rng.Float64() * 2 * math.Pi
+		n.goal = vec{pile.x - 1 + 2*math.Cos(t), pile.y + 2*math.Sin(t), 0}
+	}
+	n.toward(g.H, n.goal, 1.1*dt)
+}
+
+func (n *Ant) turn(was vec) {
+	if d := flat(was, n.At); d > 1e-6 {
+		n.Step += d
+		n.Heading += turnTo(n.Heading, math.Atan2(n.At.y-was.y, n.At.x-was.x)) * min(1, d*6)
+	}
+}
+
+// toward walks straight at a place, as far as the ground allows.
+func (n *Ant) toward(h *House, to vec, far float64) {
+	was := n.At
+	d := flat(to, n.At)
+	if d < 0.05 {
+		return
+	}
+	h.creep(&n.At, (to.x-n.At.x)/d*min(far, d), (to.y-n.At.y)/d*min(far, d))
+	n.turn(was)
+}
+
+// creep moves something along the ground, if it can step there.
+func (h *House) creep(p *vec, dx, dy float64) {
+	here := h.Over(p.x, p.y)
+	if c := h.Over(p.x+dx, p.y); c == here || walkable(here, c, antTall) {
+		p.x, here = p.x+dx, c
+	}
+	if c := h.Over(p.x, p.y+dy); c == here || walkable(here, c, antTall) {
+		p.y, here = p.y+dy, c
+	}
+	p.z += (here.Floor - p.z) * 0.25
+}
+
+// follow goes one cell at a time down a field.
+func (h *House) follow(p *vec, field []int, end vec, ox, oy, far float64) {
+	cx, cy := int(p.x), int(p.y)
+	to, best := end, field[cy*houseW+cx]
+	if best > 1 {
+		for _, d := range around {
+			x, y := cx+d[0], cy+d[1]
+			if v := field[y*houseW+x]; v >= 0 && v < best && walkable(h.At(cx, cy), h.At(x, y), antTall) {
+				to, best = vec{float64(x) + 0.5 + ox, float64(y) + 0.5 + oy, 0}, v
+			}
+		}
+	}
+	if d := flat(*p, to); d > 1e-6 {
+		h.creep(p, (to.x-p.x)/d*min(far, d), (to.y-p.y)/d*min(far, d))
+	}
+}
+
+func (g *Game) antOrder() string {
+	a := g.Ants
+	in := a.jarred()
+	switch {
+	case !g.small():
+		return "Shrink, and go and see those ants (Z)"
+	case a.Sugar == Held && a.nips > 0:
+		return "They're on you! Keep moving " + g.arrow(jarMouth.x, jarMouth.y)
+	case a.Sugar == Held && a.heldFor > 3 && a.following() == 0:
+		return "You've lost them all! Go back a bit"
+	case a.Sugar == Held && a.straggling():
+		return "Slow down! The ones at the back are losing you"
+	case a.Sugar == Held:
+		return "Lead them into the jar " + g.arrow(jarMouth.x, jarMouth.y)
+	case a.Sugar == Loose:
+		return "Get that sugar back " + g.arrow(a.At.x, a.At.y)
+	case g.inJar():
+		return "Get out of the jar! " + g.arrow(jarMouth.x, jarMouth.y)
+	case a.entering() > 0:
+		return "Stand clear. They are going in"
+	case in >= enough:
+		return "Go to the front of the jar and shut it " + g.arrow(jarMouth.x, jarMouth.y)
+	case in > 0 && g.At.z < 0.2:
+		return fmt.Sprintf("Go back to the plant for %d more ", enough-in) + g.arrow(rampFoot.x, rampFoot.y)
+	case g.At.z < 0.2:
+		return "Climb the ruler into the plant " + g.arrow(rampFoot.x, rampFoot.y)
+	}
+	return "Take some of their sugar " + g.arrow(pile.x, pile.y)
+}
+
+func (g *Game) antPrompt() string {
+	a := g.Ants
+	switch {
+	case g.canShut():
+		return "space: shut the lid"
+	case g.grabbable() && a.Sugar == Loose:
+		return "space: grab it back!"
+	case g.grabbable():
+		return "space: take a sugar lump"
+	case a.nips > 0 && a.Crumbs > 0:
+		return "G: drop a crumb"
+	}
+	return ""
+}
