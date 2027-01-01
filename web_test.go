@@ -75,10 +75,15 @@ func TestPhoneWords(t *testing.T) {
 	eating.M = Mouse{At: vec{21.5, 9.5, 0}, State: Eat}
 	ride := riding(24, 10.5, west)
 	ride.Ride.Next = 0.3
+	hunted, wrapped, chased := spiderScene(), spiderScene(), NewGame(1)
+	hunted.Ants.Spider.to(Hunt)
+	wrapped.Wrapped = 1
+	chased.Mode, chased.Size, chased.Wants = Playing, 0, 0
+	chased.Cat.to(Prowl)
 	done := NewGame(1)
 	done.finish()
 	done.Time += 2
-	for i, g := range []*Game{NewGame(1), paused, eating, ride, done, shrunk(20, 9.5, east), amongAnts(1, vec{pile.x - 1, pile.y, 0}, 0)} {
+	for i, g := range []*Game{NewGame(1), paused, eating, ride, done, shrunk(20, 9.5, east), amongAnts(1, vec{pile.x - 1, pile.y, 0}, 0), hunted, wrapped, chased} {
 		draw(s, &Canvas{}, g)
 		var all strings.Builder
 		for y := 0; y < 20; y++ {

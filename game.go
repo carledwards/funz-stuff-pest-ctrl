@@ -27,7 +27,8 @@ const (
 	fee      = 200
 	perFall  = 15
 	perBait  = 5
-	perAnt   = 5 // for each one left behind
+	perAnt   = 10 // for each one the spider got, or you left behind
+	perBat   = 20 // batted by a cat, or wrapped by a spider
 	leastPay = 40
 )
 
@@ -75,6 +76,11 @@ type Game struct {
 	Wants float64 // the size we are changing to
 	Flash float64
 
+	Cat     *Cat
+	Bats    int
+	fling   vec
+	Wrapped float64 // in silk; 0 is free
+
 	M    Mouse
 	Ants *Ants
 	Bait *vec
@@ -102,7 +108,7 @@ const jobs = 2
 
 var (
 	jobNames = [jobs]string{"THE MOUSE", "THE ANTS"}
-	jobWays  = [jobs]string{"ride it into a box", "steal their sugar, and run"}
+	jobWays  = [jobs]string{"ride it, but mind the cat", "lure them past the spider"}
 )
 
 func NewGame(seed int64) *Game {
@@ -115,8 +121,10 @@ func (g *Game) setUp() {
 	*g = Game{rng: g.rng, Job: g.Job, Best: g.Best, Earned: g.Earned, Time: g.Time, H: newHouse(g.Job), At: vec{45.5, 33.5, 0}, Angle: -2.45,
 		Size: 1, Wants: 1, Tilt: lookDown}
 	g.M = Mouse{At: vec{35.5, 29.5, 0}, Heading: math.Pi, State: Roam}
-	if g.Job == 1 {
-		g.Ants = g.newColony()
+	if g.Job == 0 {
+		g.Cat = &Cat{At: catBed, Heading: math.Pi, nap: 12 + 8*g.rng.Float64()}
+	} else {
+		g.newColony()
 		g.At, g.Angle = vec{20.5, 36, 0}, -0.85
 	}
 }
@@ -189,12 +197,18 @@ func (g *Game) Tick(dt float64) {
 	case g.Ride == nil:
 		g.M.think(g, dt)
 	}
+	if g.Mode == Playing {
+		g.catThinks(dt)
+	}
 	g.look(dt)
 }
 
 func (g *Game) steer(dt float64) {
-	if g.Stun > 0 { // tumbling
+	if g.Wrapped > 0 {
+		g.Wrapped = max(0, g.Wrapped-dt/wraps)
 		g.Vel = vec{}
+	} else if g.Stun > 0 { // tumbling
+		g.Vel = vec{g.fling.x * g.Stun, g.fling.y * g.Stun, 0}
 		g.Angle += 7 * g.Stun * dt
 	} else {
 		if turn := g.on(CmdRight) - g.on(CmdLeft); g.StickX != 0 {
@@ -211,6 +225,10 @@ func (g *Game) steer(dt float64) {
 		if g.Job == 1 && g.Ants.Sugar == Held {
 			walk = carryWalk
 		}
+		if g.H.Over(g.At.x, g.At.y).Web && g.grounded() && g.small() {
+			walk *= webSlows
+		}
+		g.fling = vec{}
 		ahead = math.Copysign(min(1, math.Abs(ahead)), ahead)
 		speed := g.between(walk, bigWalk) / max(1, math.Hypot(ahead, side))
 		if ahead <= 0 {
@@ -222,6 +240,7 @@ func (g *Game) steer(dt float64) {
 	}
 	was := g.At
 	g.shove(g.Vel.x*dt, g.Vel.y*dt)
+	g.bump(dt)
 	floor := g.H.Over(g.At.x, g.At.y).Floor
 	if drop := g.At.z - floor; g.Fall == 0 && drop > 0 && drop <= maxStep { // a step down
 		g.At.z -= drop * min(1, 14*dt)
@@ -233,6 +252,7 @@ func (g *Game) steer(dt float64) {
 		g.At.z += (floor - g.At.z) * min(1, 14*dt)
 		if g.Fall > 0 {
 			g.At.z = floor
+			g.noise(landNoise * min(2, g.Fall/jumpSpeed))
 		}
 		g.Fall = 0
 	}
@@ -262,6 +282,13 @@ func (g *Game) shove(dx, dy float64) {
 	if !g.grounded() {
 		step = 0.05
 	}
+	if g.small() && !g.room(g.At.x, g.At.y, wide, tall, step) {
+		// Caught on an edge, after stepping off something or shutting a lid.
+		// The middle of a cell always has room.
+		g.At.x += (math.Floor(g.At.x) + 0.5 - g.At.x) * 0.15
+		g.At.y += (math.Floor(g.At.y) + 0.5 - g.At.y) * 0.15
+		return
+	}
 	if g.room(g.At.x+dx, g.At.y, wide, tall, step) {
 		g.At.x += dx
 	}
@@ -272,7 +299,7 @@ func (g *Game) shove(dx, dy float64) {
 
 // Jump is for the small; grown-ups don't jump in other people's kitchens.
 func (g *Game) Jump() {
-	if g.small() && g.Ride == nil && g.grounded() && g.Stun == 0 {
+	if g.small() && g.Ride == nil && g.grounded() && g.Stun == 0 && g.Wrapped == 0 {
 		g.Fall = -jumpSpeed
 	}
 }
@@ -280,9 +307,11 @@ func (g *Game) Jump() {
 // Alter starts changing size, if there is anything to do that for.
 func (g *Game) Alter() {
 	switch {
-	case g.altering() || g.Ride != nil || g.Stun > 0 || !g.grounded():
+	case g.altering() || g.Ride != nil || g.Stun > 0 || g.Wrapped > 0 || !g.grounded():
 	case g.small() && !g.room(g.At.x, g.At.y, bigWide, 17, maxStep):
 		g.say("No room to grow here. Get into the open", 2.5)
+	case g.small() && g.Job == 1 && g.Ants.Active >= 0:
+		g.say("Shut the lid first", 2)
 	default:
 		g.Wants = 1 - g.Size
 		g.Vel, g.Flash = vec{}, 0.4
@@ -299,10 +328,12 @@ func (g *Game) alter(dt float64) {
 		return
 	}
 	g.Flash = 0.3
-	if g.small() && g.Job == 1 {
+	if g.big() && g.Job == 1 && g.Ants.jarred() > 0 { // that will do
+		g.finish()
+	} else if g.small() && g.Job == 1 {
 		g.say("Up the ruler, and into the plant", 4)
 	} else if g.small() && g.Baits == 0 {
-		g.say("Put down some cheese, then get out of sight", 4)
+		g.say("Put down some cheese. And don't wake the cat", 4)
 	}
 }
 
@@ -345,6 +376,8 @@ func (g *Game) Prompt() string {
 		return "Z: shrink"
 	case g.Job == 1:
 		return g.antPrompt()
+	case g.Cat.up() || g.Cat.about() && g.Cat.Noise >= suspicious:
+		return ""
 	case g.small() && g.M.State == Eat && g.dist() < 2.2:
 		return "space: jump on!"
 	case g.small() && g.H.Over(g.At.x, g.At.y).Ch == 't':
@@ -369,7 +402,7 @@ func (g *Game) Act() {
 
 func (g *Game) Drop() {
 	switch {
-	case g.altering() || g.Ride != nil || g.Stun > 0:
+	case g.altering() || g.Ride != nil || g.Stun > 0 || g.Wrapped > 0:
 	case g.Job == 1:
 		g.crumble()
 	case !g.small():
@@ -392,9 +425,11 @@ func (g *Game) Drop() {
 
 // Pay is what the job is worth so far.
 func (g *Game) Pay() int {
-	pay := fee - int(g.Run)/2 - perFall*g.Falls - perBait*max(0, g.Baits-1)
-	if g.Job == 1 && g.Mode == Done {
-		pay -= perAnt * (colony - g.Ants.jarred())
+	pay := fee - perFall*g.Falls - perBait*max(0, g.Baits-1) - perBat*g.Bats
+	if g.Job == 0 {
+		pay -= int(g.Run) / 2
+	} else if pay -= int(g.Run)/4 + perAnt*g.Ants.eaten(); g.Mode == Done {
+		pay -= perAnt * g.Ants.left()
 	}
 	return max(leastPay, pay)
 }
@@ -440,6 +475,8 @@ func (g *Game) labels() (act, bait string) {
 		act = "start"
 	case g.Ride != nil:
 		act = "HOLD ON"
+	case g.Wrapped > 0:
+		act = "WRIGGLE"
 	case g.Job == 1 && g.canShut():
 		act = "shut lid"
 	case g.Job == 1 && g.grabbable():

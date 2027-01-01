@@ -241,8 +241,20 @@ func (g *Game) order() string {
 		return g.antOrder()
 	case !g.small():
 		return "Shrink, and get after that mouse (Z)"
+	case g.Cat.up() && g.Ride != nil:
+		return "THE CAT! Ride for the box " + g.arrow(box.x, box.y)
+	case g.Cat.up() && g.hidden():
+		return "Stay under here until the cat gives up"
+	case g.Cat.up():
+		to := g.nearestCover()
+		return "THE CAT! Get under something " + g.arrow(to.x, to.y)
 	case g.Ride != nil:
 		return "Ride it into the box to catch it " + g.arrow(box.x, box.y)
+	case g.Cat.about() && g.Ride == nil && (g.Cat.Noise > 0.12 || g.M.State == Hide):
+		if g.hidden() {
+			return "Out of sight. Wait for the cat to pass"
+		}
+		return "Stay behind the cat, or under something"
 	case g.M.State == Hide:
 		return "It is in its hole. Wait for it"
 	case g.Bait == nil:
@@ -303,6 +315,8 @@ func draw(s tcell.Screen, cv *Canvas, g *Game) {
 		}
 		if g.Job == 1 {
 			drawCount(s, ox, oy, w, hud, g)
+		} else if g.Cat != nil {
+			drawNoise(s, ox, oy, w, hud, g)
 		}
 		if g.Ride != nil {
 			drawBalance(s, ox+w/2, oy+4, hud, g)
@@ -340,7 +354,7 @@ func drawHUD(s tcell.Screen, ox, y, w int, st tcell.Style, g *Game) {
 	text(s, ox+2, y+1, "> "+hint(g.order()), st.Foreground(rgb(colGreen)))
 	falls := fmt.Sprintf("falls %d  %s", g.Falls, clock(g.Run))
 	if g.Job == 1 {
-		falls = clock(g.Run)
+		falls = fmt.Sprintf("traps %d  %s", g.Ants.trapsLeft(), clock(g.Run))
 	}
 	text(s, ox+w-2-len(falls), y+1, falls, dim)
 }
@@ -388,16 +402,69 @@ func drawBalance(s tcell.Screen, cx, y int, st tcell.Style, g *Game) {
 	text(s, cx-len(warn)/2, y+2, warn, red.Reverse(true))
 }
 
+// drawNoise shows how near the cat is to waking.
+func drawNoise(s tcell.Screen, ox, y, w int, st tcell.Style, g *Game) {
+	const bars = 20
+	c := g.Cat
+	text(s, ox, y, strings.Repeat(" ", w), st)
+	grey := st.Foreground(tcell.NewRGBColor(150, 146, 160))
+	dark := st.Foreground(tcell.NewRGBColor(70, 68, 82))
+	how, col := "asleep", colGreen
+	switch {
+	case c.about() && c.Noise >= suspicious:
+		how, col = "staring at you", colRed
+	case c.about() && c.Noise > 0.12:
+		how, col = "what was that?", colGold
+	case c.State == Home:
+		how = "going back to bed"
+	case c.State == Stroll:
+		how, col = "on its rounds", colGold
+	case c.State == Crouch || c.State == Pounce:
+		how, col = "ABOUT TO POUNCE!", colRed
+	case c.up():
+		how, col = "AWAKE!", colRed
+	case c.Noise >= eyeOpens:
+		how, col = "one eye open", colRed
+	case c.Noise >= earTwitch:
+		how, col = "stirring", colGold
+	}
+	x := ox + max(1, (w-bars-30)/2)
+	label := "NOISE "
+	if c.about() {
+		label = " SEEN "
+	}
+	text(s, x, y, label, grey)
+	x += 6
+	for i := 0; i < bars; i++ {
+		b := dark
+		if at := float64(i) / bars; c.up() || at < c.Noise {
+			b = st.Foreground(rgb(colGreen))
+			if at >= eyeOpens {
+				b = st.Foreground(rgb(colRed))
+			} else if at >= earTwitch {
+				b = st.Foreground(rgb(colGold))
+			}
+		}
+		s.SetContent(x+i, y, '▌', noExtras, b)
+	}
+	look := st.Foreground(rgb(col))
+	if c.State == Crouch {
+		look = look.Bold(true).Reverse(math.Sin(g.Time*20) > 0)
+	}
+	text(s, x+bars+2, y, "CAT ", grey)
+	text(s, x+bars+6, y, how, look)
+}
+
 // drawCount shows where every ant is: one mark each.
 func drawCount(s tcell.Screen, ox, y, w int, st tcell.Style, g *Game) {
 	a := g.Ants
-	jar, trail := a.jarred(), a.trail()
+	jar, trail, gone := a.jarred(), a.trail(), a.eaten()
 	after := len(trail) + a.entering()
 	grey := st.Foreground(tcell.NewRGBColor(150, 146, 160))
 	brown, gold := st.Foreground(rgb(Color{196, 110, 70})), st.Foreground(rgb(colGold))
 	green, red := st.Foreground(rgb(colGreen)), st.Foreground(rgb(colRed)).Bold(true)
 	text(s, ox, y, strings.Repeat(" ", w), st)
-	x := ox + max(1, (w-colony-46)/2)
+	x := ox + max(1, (w-colony-44)/2)
 	group := func(label string, n int, style func(i int) tcell.Style) {
 		text(s, x, y, label, grey)
 		x += len(label)
@@ -405,17 +472,21 @@ func drawCount(s tcell.Screen, ox, y, w int, st tcell.Style, g *Game) {
 			s.SetContent(x, y, '▌', noExtras, style(i))
 			x++
 		}
-		x += 3
+		x += 2
 	}
 	plain := func(c tcell.Style) func(int) tcell.Style { return func(int) tcell.Style { return c } }
-	group(fmt.Sprintf("PLANT %d ", colony-jar-after), colony-jar-after, plain(brown))
+	home := a.left() - after
+	group(fmt.Sprintf("PLANT %d ", home), home, plain(brown))
 	group(fmt.Sprintf("FOLLOWING %d ", after), after, func(i int) tcell.Style {
 		if i < len(trail) && trail[i] >= worries { // about to give up on you
 			return red.Reverse(math.Sin(g.Time*14) > 0)
 		}
 		return gold
 	})
-	group(fmt.Sprintf("JAR %d of %d ", jar, enough), jar, plain(green))
+	group(fmt.Sprintf("CAUGHT %d ", jar), jar, plain(green))
+	if gone > 0 {
+		group(fmt.Sprintf("EATEN %d ", gone), gone, plain(red))
+	}
 }
 
 // drawGrip shows how much hold you have left, on a mouse or on some sugar.
@@ -460,10 +531,12 @@ func drawSheet(s tcell.Screen, cx, y int, st tcell.Style, g *Game) {
 	}
 	what := "One mouse, in a box, rather pleased with itself."
 	how := fmt.Sprintf("time %s   %s   %.0f seconds in the saddle", clock(g.Run), falls, g.RideFor)
+	if g.Bats > 0 {
+		how = fmt.Sprintf("time %s   %s   batted by the cat: %d", clock(g.Run), falls, g.Bats)
+	}
 	if g.Job == 1 {
-		n := g.Ants.jarred()
-		what = fmt.Sprintf("%d ants, in a jar, with all the sugar they want.", n)
-		how = fmt.Sprintf("time %s   sugar lost %d   ants left behind %d", clock(g.Run), g.Falls, colony-n)
+		what = fmt.Sprintf("%d of %d ants, caught, with all the sugar they want.", g.Ants.jarred(), colony)
+		how = fmt.Sprintf("time %s   eaten %d   left behind %d", clock(g.Run), g.Ants.eaten(), g.Ants.left())
 	}
 	next := "space: pick a job   R: this one again   Q: quit"
 	lines := []string{g.jobName(), "", "", "", "", "", "", "", what, how,

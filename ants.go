@@ -10,7 +10,6 @@ import (
 // will follow it anywhere, such as into a jar.
 const (
 	colony     = 16
-	enough     = 12 // in the jar before the lid can go on
 	antTall    = 0.3
 	antStep    = 0.3
 	antSpeed   = 3.08
@@ -35,15 +34,55 @@ const (
 var (
 	pile     = vec{45.5, 14.5, 0}
 	rampFoot = vec{20.5, 13.9, 0}
-	jarMouth = vec{10.2, 36.5, 0}
-	jarBack  = vec{4.5, 36.5, 0}
+
+	traps = [...]Trap{
+		{"jar", 1, 1, 36}, {"matchbox", 1, 1, 18}, {"tin", 37, -1, 38}, {"teacup", 54, -1, 30},
+	}
 )
+
+// Trap is something for ants to go into. Each can be shut once.
+type Trap struct {
+	Name string
+	x    int // the column at its back
+	way  int // it opens east, or west
+	y    int // its middle row
+}
+
+// at is a place so far from the back of the trap, and off its middle line.
+func (t *Trap) at(deep, off float64) vec {
+	x := float64(t.x) + deep
+	if t.way < 0 {
+		x = float64(t.x) + 1 - deep
+	}
+	return vec{x, float64(t.y) + 0.5 + off, 0}
+}
+
+func (t *Trap) back() vec  { return t.at(3.5, 0) }
+func (t *Trap) mouth() vec { return t.at(9.2, 0) }
+
+// deep is how far something is from the back.
+func (t *Trap) deep(p vec) float64 {
+	if t.way < 0 {
+		return float64(t.x) + 1 - p.x
+	}
+	return p.x - float64(t.x)
+}
+
+// trapAt is the open trap that a place is inside, or -1.
+func (g *Game) trapAt(p vec) int {
+	if c := g.H.Over(p.x, p.y); c.Ch == 'j' {
+		return int(c.Kind)
+	}
+	return -1
+}
 
 type Ant struct {
 	At      vec
 	Heading float64
 	Step    float64
 	Jarred  bool
+	In      int  // which trap
+	Eaten   bool // well, taken
 	Follows bool // it is after the lump you took
 	ToJar   bool // it followed you in, and can smell the sugar in there
 	Behind  int  // cells between it and the lump
@@ -66,18 +105,21 @@ type Ants struct {
 	Hold    float64
 	Crumbs  int
 	Dropped []Crumb
-	Baited  bool  // there is sugar in the jar
+	Active  int // the trap with sugar in it, or -1
+	Used    [len(traps)]bool
+	Spider  Spider
 	field   []int // to the sugar
 	home    []int
 	jar     []int
 	refresh float64
 	nips    int
 	heldFor float64
-	waiting int // were still going into the jar a moment ago
+	waiting int // were still going into the trap a moment ago
 }
 
 func (g *Game) newColony() *Ants {
-	a := &Ants{Hold: 1, home: g.H.antField(pile), jar: g.H.antField(jarBack)}
+	a := &Ants{Hold: 1, home: g.H.antField(pile), Active: -1}
+	a.Spider = Spider{At: vec{30.5, 25.5, 0}, Guards: -1}
 	for i := 0; i < colony; i++ {
 		t := float64(i) * 2.4
 		at := vec{pile.x - 1 + math.Cos(t)*(0.6+float64(i)*0.13), pile.y + math.Sin(t)*(0.6+float64(i)*0.13), 0}
@@ -89,6 +131,8 @@ func (g *Game) newColony() *Ants {
 
 			ox: g.rng.Float64()*0.6 - 0.3, oy: g.rng.Float64()*0.6 - 0.3, goal: at})
 	}
+	g.Ants = a
+	g.spin()
 	return a
 }
 
@@ -134,7 +178,7 @@ func (g *Game) source() (vec, bool) {
 	return vec{}, false
 }
 
-func (g *Game) inJar() bool { return g.H.Over(g.At.x, g.At.y).Ch == 'j' }
+func (g *Game) inTrap() bool { return g.trapAt(g.At) >= 0 }
 
 func (a *Ants) jarred() (n int) {
 	for i := range a.All {
@@ -152,6 +196,52 @@ func (a *Ants) following() (n int) {
 		}
 	}
 	return n
+}
+
+func (a *Ants) eaten() (n int) {
+	for i := range a.All {
+		if a.All[i].Eaten {
+			n++
+		}
+	}
+	return n
+}
+
+// inActive is how many are in the trap that is still open.
+func (a *Ants) inActive() (n int) {
+	for i := range a.All {
+		if a.All[i].Jarred && a.All[i].In == a.Active {
+			n++
+		}
+	}
+	return n
+}
+
+func (a *Ants) left() int { return colony - a.jarred() - a.eaten() }
+
+func (a *Ants) trapsLeft() (n int) {
+	for _, used := range a.Used {
+		if !used {
+			n++
+		}
+	}
+	return n
+}
+
+// nearestTrap is the closest one you could still use, away from the spider if possible.
+func (g *Game) nearestTrap() *Trap {
+	best := &traps[0]
+	far := 1e9
+	for i := range traps {
+		d := flat(traps[i].mouth(), g.At)
+		if g.Ants.Spider.Guards == i {
+			d += 100
+		}
+		if !g.Ants.Used[i] && d < far {
+			best, far = &traps[i], d
+		}
+	}
+	return best
 }
 
 // entering is how many are on their way into the jar by themselves.
@@ -183,26 +273,52 @@ func (a *Ants) straggling() bool {
 // grabbable reports whether there is a lump within reach.
 func (g *Game) grabbable() bool {
 	a := g.Ants
-	return g.small() && (a.Sugar == InPile && flat(g.At, pile) < 1.6 || a.Sugar == Loose && flat(g.At, a.At) < 1.3)
+	return g.small() && (a.Sugar == InPile && a.Active < 0 && flat(g.At, pile) < 1.6 || a.Sugar == Loose && flat(g.At, a.At) < 1.3)
 }
 
 func (g *Game) canShut() bool {
-	return g.small() && g.Ants.Baited && g.Ants.Sugar == InPile && g.Ants.jarred() >= enough && !g.inJar() && flat(g.At, jarMouth) < 2.6
+	a := g.Ants
+	return g.small() && a.Active >= 0 && a.inActive() > 0 && !g.inTrap() && flat(g.At, traps[a.Active].mouth()) < 2.6
+}
+
+// shut puts the lid on. That trap is done with, and the spider moves on.
+func (g *Game) shut() {
+	a := g.Ants
+	t := &traps[a.Active]
+	for i := range a.All { // whoever is through the door is in
+		if n := &a.All[i]; !n.Eaten && !n.Jarred && g.trapAt(n.At) == a.Active {
+			n.Jarred, n.In, n.Follows = true, a.Active, false
+		}
+	}
+	n := a.inActive()
+	x := int(math.Floor(t.at(7.5, 0).x))
+	for y := t.y - 1; y <= t.y+1; y++ {
+		*g.H.At(x, y) = Cell{Ch: 'J', Room: 1, Floor: 2.2, Kind: byte(a.Active)}
+	}
+	a.Used[a.Active], a.Active, a.waiting = true, -1, 0
+	for i := range a.All {
+		a.All[i].ToJar = false
+	}
+	if a.left() == 0 || a.trapsLeft() == 0 {
+		g.finish()
+		return
+	}
+	g.say(fmt.Sprintf("%d in the %s! The spider is on the move", n, t.Name), 4)
+	g.spin()
 }
 
 // actAnts is the space bar on this job. It reports whether it did anything.
 func (g *Game) actAnts() bool {
 	a := g.Ants
 	switch {
+	case g.Wrapped > 0:
+		g.Wrapped = max(0, g.Wrapped-wriggle)
 	case g.canShut():
-		for y := 35; y <= 37; y++ {
-			*g.H.At(8, y) = Cell{Ch: 'J', Room: 1, Floor: 2.2}
-		}
-		g.finish()
+		g.shut()
 	case g.grabbable():
 		if a.Sugar == InPile {
 			a.Crumbs = crumbCount
-			g.say("RUN! Lead them to the jar", 3)
+			g.say("RUN! Pick a trap, and mind the spider", 3)
 		} else {
 			g.say("Got it back! Run!", 2)
 		}
@@ -248,10 +364,13 @@ func (g *Game) antsThink(dt float64) {
 			a.field = f
 		}
 	}
+	g.spiderThinks(dt)
 	a.nips = 0
 	a.heldFor += dt
 	for i := range a.All {
-		g.antThinks(&a.All[i], from, smell, dt)
+		if !a.All[i].Eaten {
+			g.antThinks(&a.All[i], from, smell, dt)
+		}
 	}
 	left := a.Dropped[:0]
 	for _, c := range a.Dropped {
@@ -260,19 +379,25 @@ func (g *Game) antsThink(dt float64) {
 		}
 	}
 	a.Dropped = left
-	if was := a.waiting; was > 0 && a.entering() == 0 {
-		if n := a.jarred(); n < enough {
-			g.say(fmt.Sprintf("%d in the jar. Go back for %d more", n, enough-n), 4)
-		} else {
-			g.say("That's enough. Shut the lid!", 4)
+	if a.Active >= 0 && a.entering() == 0 {
+		if a.inActive() == 0 {
+			a.Active = -1
+			g.say("Nobody came. That trap is still good", 3)
+		} else if a.waiting > 0 {
+			g.say("They are in. Shut the lid!", 4)
 		}
+	}
+	if a.left() == 0 && a.Active < 0 {
+		g.finish()
+		return
 	}
 	a.waiting = a.entering()
 
 	switch a.Sugar {
 	case Held:
-		if g.inJar() && g.At.x < 6 {
-			a.Sugar, a.Baited, a.refresh = InPile, true, 0
+		if t := g.trapAt(g.At); t >= 0 && traps[t].deep(g.At) < 5 {
+			a.Sugar, a.Active, a.refresh = InPile, t, 0
+			a.jar = g.H.antField(traps[t].back())
 			n := a.following()
 			for i := range a.All {
 				a.All[i].ToJar = a.All[i].ToJar || a.All[i].Follows
@@ -281,7 +406,7 @@ func (g *Game) antsThink(dt float64) {
 			g.say(fmt.Sprintf("You brought %d. Get out of their way!", n), 4)
 			return
 		}
-		if a.nips == 0 {
+		if a.nips == 0 || g.Wrapped > 0 { // they keep clear of silk
 			a.Hold = min(1, a.Hold+0.3*dt)
 			return
 		}
@@ -294,7 +419,7 @@ func (g *Game) antsThink(dt float64) {
 	case Loose:
 		hands := 0
 		for i := range a.All {
-			if !a.All[i].Jarred && flat(a.All[i].At, a.At) < 1.2 {
+			if !a.All[i].Jarred && !a.All[i].Eaten && flat(a.All[i].At, a.At) < 1.2 {
 				hands++
 			}
 		}
@@ -320,7 +445,7 @@ func (g *Game) antThinks(n *Ant, from vec, smell bool, dt float64) {
 	if n.Jarred { // milling about in there
 		if n.idle -= dt; n.idle < 0 {
 			n.idle = 0.5 + g.rng.Float64()
-			n.goal = vec{3.3 + g.rng.Float64()*2.6, 35.3 + g.rng.Float64()*2.4, 0}
+			n.goal = traps[n.In].at(2.3+g.rng.Float64()*2.6, g.rng.Float64()*2.4-1.2)
 		}
 		n.toward(g.H, n.goal, 1.2*dt)
 		return
@@ -338,12 +463,16 @@ func (g *Game) antThinks(n *Ant, from vec, smell bool, dt float64) {
 	}
 	i := g.H.index(n.At)
 	was := n.At
+	pace := antSpeed * n.pace
+	if g.H.Cells[i].Web {
+		pace *= webSlows
+	}
 	if n.ToJar {
-		if g.H.Over(n.At.x, n.At.y).Ch == 'j' && n.At.x < 7.4 {
-			n.Jarred = true
+		if g.trapAt(n.At) == a.Active && traps[a.Active].deep(n.At) < 6.4 {
+			n.Jarred, n.In, n.ToJar = true, a.Active, false
 			return
 		}
-		g.H.follow(&n.At, a.jar, jarBack, n.ox, n.oy, antSpeed*n.pace*dt)
+		g.H.follow(&n.At, a.jar, traps[a.Active].back(), n.ox, n.oy, pace*dt)
 		n.turn(was)
 		return
 	}
@@ -367,10 +496,10 @@ func (g *Game) antThinks(n *Ant, from vec, smell bool, dt float64) {
 		case a.Sugar == Loose && d < 0.6:
 			return
 		case d < 1.2:
-			n.toward(g.H, from, antSpeed*n.pace*dt)
+			n.toward(g.H, from, pace*dt)
 			return
 		default:
-			g.H.follow(&n.At, a.field, from, n.ox, n.oy, antSpeed*n.pace*dt)
+			g.H.follow(&n.At, a.field, from, n.ox, n.oy, pace*dt)
 			n.turn(was)
 			return
 		}
@@ -438,28 +567,36 @@ func (h *House) follow(p *vec, field []int, end vec, ox, oy, far float64) {
 
 func (g *Game) antOrder() string {
 	a := g.Ants
-	in := a.jarred()
+	t := g.nearestTrap()
+	if a.Active >= 0 {
+		t = &traps[a.Active]
+	}
+	there := g.arrow(t.mouth().x, t.mouth().y)
 	switch {
 	case !g.small():
 		return "Shrink, and go and see those ants (Z)"
+	case g.Wrapped > 0:
+		return "Wriggle out of the web!"
 	case a.Sugar == Held && a.nips > 0:
-		return "They're on you! Keep moving " + g.arrow(jarMouth.x, jarMouth.y)
+		return "They're on you! Keep moving " + there
+	case a.Spider.State == Hunt:
+		return "Spider! Hurry, or drop a crumb (G)"
 	case a.Sugar == Held && a.heldFor > 3 && a.following() == 0:
 		return "You've lost them all! Go back a bit"
 	case a.Sugar == Held && a.straggling():
 		return "Slow down! The ones at the back are losing you"
 	case a.Sugar == Held:
-		return "Lead them into the jar " + g.arrow(jarMouth.x, jarMouth.y)
+		return fmt.Sprintf("Lead them to a trap, say the %s %s", t.Name, there)
 	case a.Sugar == Loose:
 		return "Get that sugar back " + g.arrow(a.At.x, a.At.y)
-	case g.inJar():
-		return "Get out of the jar! " + g.arrow(jarMouth.x, jarMouth.y)
+	case a.Active >= 0 && g.inTrap():
+		return "Get out of there! " + there
 	case a.entering() > 0:
 		return "Stand clear. They are going in"
-	case in >= enough:
-		return "Go to the front of the jar and shut it " + g.arrow(jarMouth.x, jarMouth.y)
-	case in > 0 && g.At.z < 0.2:
-		return fmt.Sprintf("Go back to the plant for %d more ", enough-in) + g.arrow(rampFoot.x, rampFoot.y)
+	case a.Active >= 0:
+		return fmt.Sprintf("Go to the front of the %s and shut it %s", t.Name, there)
+	case a.jarred() > 0 && g.At.z < 0.2:
+		return fmt.Sprintf("Fetch %d more ants %s or Z: finish here", a.left(), g.arrow(rampFoot.x, rampFoot.y))
 	case g.At.z < 0.2:
 		return "Climb the ruler into the plant " + g.arrow(rampFoot.x, rampFoot.y)
 	}
@@ -469,13 +606,15 @@ func (g *Game) antOrder() string {
 func (g *Game) antPrompt() string {
 	a := g.Ants
 	switch {
+	case g.Wrapped > 0:
+		return "space: wriggle!"
 	case g.canShut():
 		return "space: shut the lid"
 	case g.grabbable() && a.Sugar == Loose:
 		return "space: grab it back!"
 	case g.grabbable():
 		return "space: take a sugar lump"
-	case a.nips > 0 && a.Crumbs > 0:
+	case a.Sugar == Held && (a.nips > 0 || a.Spider.State == Hunt) && a.Crumbs > 0:
 		return "G: drop a crumb"
 	}
 	return ""

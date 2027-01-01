@@ -160,8 +160,8 @@ func wallTex(c *Cell, a, z, t, now float64) (Color, float64) {
 			return Color{58, 74, 120}, 0
 		}
 		return soften(Color{96, 120, 180}.mul(0.93+0.12*noise(int(a*4), int(z*4))), Color{96, 120, 180}, t), 0
-	case 'J':
-		return glassTex(a, z), 0.25
+	case 'J', 'j':
+		return tinTex(c.Kind, a, z)
 	}
 	if c.Room == 1 { // the living room
 		switch {
@@ -197,6 +197,34 @@ func wallTex(c *Cell, a, z, t, now float64) (Color, float64) {
 	return soften(Color{230, 204, 146}, plain, t), 0
 }
 
+// tinTex is the outside of each of the traps.
+func tinTex(kind byte, a, z float64) (Color, float64) {
+	switch kind {
+	case 1: // a matchbox
+		switch {
+		case z < 0.5:
+			return Color{112, 66, 52}.mul(0.85 + 0.3*noise(int(a*6), int(z*8))), 0
+		case z > 0.85 && z < 1.85 && frac(a/3.2) > 0.25 && frac(a/3.2) < 0.75:
+			return Color{250, 226, 120}, 0
+		}
+		return Color{212, 62, 50}, 0
+	case 2: // a tin, with its label still on
+		switch {
+		case z < 0.35 || z > 1.95:
+			return Color{206, 212, 220}, 0.1
+		case z > 1 && z < 1.5 && frac(a/2.4) > 0.3:
+			return Color{250, 246, 232}, 0
+		}
+		return Color{70, 140, 88}, 0
+	case 3: // a teacup
+		if z > 1.35 && z < 1.6 || z > 0.9 && z < 1.2 && frac(a) < 0.4 {
+			return Color{76, 112, 200}, 0
+		}
+		return Color{246, 244, 238}, 0.1
+	}
+	return glassTex(a, z), 0.25
+}
+
 // glassTex is greenish, with a shine on it.
 func glassTex(a, z float64) Color {
 	if s := frac((a + z*0.8) / 2.6); s > 0.3 && s < 0.38 || s > 0.44 && s < 0.47 {
@@ -219,6 +247,11 @@ func trapTex(a, z, now float64) (Color, float64) {
 }
 
 func floorTex(c *Cell, x, y, t, now float64) (Color, float64) {
+	if c.Web && t < 30 {
+		if u, v := frac(x*0.9), frac(y*0.9); u < 0.09 || v < 0.09 || frac((x+y)*0.9) < 0.1 || frac((x-y)*0.9) < 0.1 {
+			return Color{240, 244, 252}, 0.5
+		}
+	}
 	switch c.Ch {
 	case 't':
 		if frac(x*0.7+now*0.8) < 0.45 && math.Abs(frac(y/4+0.25)-0.5) < 0.3 {
@@ -258,9 +291,10 @@ func floorTex(c *Cell, x, y, t, now float64) (Color, float64) {
 	case 'Q':
 		return Color{236, 90, 76}, 0
 	case 'J':
-		return Color{190, 232, 222}, 0.2
+		return tinTex(c.Kind, x, 2.1)
 	case 'j':
-		if frac(x*0.7+now*0.8) < 0.45 && math.Abs(y-36.5) < 0.7 {
+		tr := &traps[c.Kind]
+		if frac(tr.deep(vec{x, y, 0})*0.7+now*0.8) < 0.45 && math.Abs(y-tr.back().y) < 0.7 {
 			return Color{120, 255, 150}, 0.9 // this way in
 		}
 		return Color{118, 168, 160}, 0.1
@@ -326,6 +360,9 @@ func topTex(c *Cell, x, y, t float64) (Color, float64) {
 	case 'Y':
 		return Color{112, 136, 196}, 0
 	case 'j':
+		if c.Kind > 0 {
+			return tinTex(c.Kind, x, 2.1)
+		}
 		return Color{150, 204, 194}, 0.1
 	}
 	plain := Color{186, 130, 80}

@@ -17,6 +17,8 @@ type Cell struct {
 	Floor  float64
 	Lo, Hi float64
 	Sun    bool
+	Web    bool // the spider has been here
+	Kind   byte // which of the traps this is part of
 	Room   byte // 0 is the kitchen, 1 the living room
 }
 
@@ -152,10 +154,16 @@ func (h *House) lounge() {
 	h.box(8, 27, 9, 28, Cell{Ch: 'Q', Floor: 2})
 	h.box(10, 29, 11, 30, Cell{Ch: 'Q', Floor: 2})
 
-	h.box(1, 34, 8, 34, Cell{Ch: 'J', Floor: 2.2}) // the jar, on its side
-	h.box(1, 38, 8, 38, Cell{Ch: 'J', Floor: 2.2})
-	h.box(1, 35, 2, 37, Cell{Ch: 'J', Floor: 2.2})
-	h.box(3, 35, 8, 37, Cell{Ch: 'j', Lo: 2.1, Hi: 2.3})
+	for i, t := range traps { // each lies on its side, open at one end
+		col := func(u float64) int { return int(math.Floor(t.at(u, 0).x)) }
+		for u := 0.5; u < 8; u++ {
+			x := col(u)
+			h.box(x, t.y-2, x, t.y+2, Cell{Ch: 'J', Floor: 2.2, Kind: byte(i)})
+			if u > 2 {
+				h.box(x, t.y-1, x, t.y+1, Cell{Ch: 'j', Lo: 2.1, Hi: 2.3, Kind: byte(i)})
+			}
+		}
+	}
 }
 
 var outside = &Cell{Ch: '#', Solid: true}

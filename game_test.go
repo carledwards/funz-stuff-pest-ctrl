@@ -22,6 +22,7 @@ func shrunk(x, y, angle float64) *Game {
 	g.Mode, g.Size, g.Wants, g.Tilt = Playing, 0, 0, 0
 	g.At, g.Angle = vec{x, y, 0}, angle
 	g.M.State, g.M.For = Hide, -1e9
+	g.Cat = nil
 	return g
 }
 
@@ -237,6 +238,12 @@ type bot struct {
 	lean    float64
 	wait    int
 	careful bool // waits for slow ants
+	was     vec
+	still   int
+	tries   int // how often it has seen us coming
+	bolting bool
+	alone   bool // nobody followed last time
+	wary    bool // keeps away from the spider
 	sneak   bool // got round behind it, and closing in
 }
 
@@ -274,8 +281,23 @@ func (b *bot) walk(to vec) {
 
 func (b *bot) turn() {
 	g := b.g
+	if bolts := g.M.State == Bolt; bolts != b.bolting {
+		if b.bolting = bolts; bolts {
+			b.tries++
+		}
+	}
 	switch {
 	case g.altering() || g.Stun > 0:
+	case g.Cat.up() && g.Ride == nil && g.small():
+		b.sneak = false
+		if b.hold(CmdForward, false); !g.hidden() {
+			b.walk(g.nearestCover())
+		}
+	case g.Cat.about() && g.Ride == nil && g.small() && (g.Cat.Noise > 0.2 || g.hidden() && g.Cat.State == Stroll && flat(g.At, g.Cat.At) < 16):
+		b.sneak = false
+		if b.hold(CmdForward, false); !g.hidden() {
+			b.walk(g.nearestCover())
+		}
 	case g.Ride != nil:
 		b.hold(CmdForward, false)
 		if b.wait--; b.wait > 0 {
@@ -320,7 +342,7 @@ func (b *bot) turn() {
 		}
 	default: // out of its sight
 		b.sneak = false
-		if away := (vec{44.5, 34.5, 0}); math.Hypot(away.x-g.At.x, away.y-g.At.y) > 1 {
+		if away := []vec{{44.5, 34.5, 0}, {30.5, 34.5, 0}, {44.5, 18.5, 0}}[b.tries%3]; math.Hypot(away.x-g.At.x, away.y-g.At.y) > 1 {
 			b.walk(away)
 		} else {
 			b.hold(CmdForward, false)

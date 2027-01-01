@@ -33,6 +33,7 @@ type Canvas struct {
 	fx, fy float64
 	scale  float64 // how big the viewer is; 1 is pest-sized
 	time   float64
+	watch  *Cat    // whose view is marked on the floor
 	back   bool    // this one looks behind you
 	page   page    // the frame it is drawn into
 	mirror *Canvas // and this is where to put it
@@ -75,6 +76,10 @@ func (cv *Canvas) Draw(g *Game) {
 	}
 	cv.at.z += math.Sin(g.Bob) * 0.018 * cv.scale
 	cv.mid = float64(cv.H)*0.48 + tilt*cv.focal
+	cv.watch = nil
+	if g.Cat.about() && g.Mode == Playing && g.small() {
+		cv.watch = g.Cat
+	}
 	for x := 0; x < cv.W; x++ {
 		cv.column(g.H, x)
 	}
@@ -85,6 +90,9 @@ func (cv *Canvas) Draw(g *Game) {
 	if g.Job == 1 && g.Ants.Sugar == Held && !cv.back {
 		cv.carry(g)
 		cv.rearView(g)
+	}
+	if g.Wrapped > 0 && !cv.back {
+		cv.webbed(g.Wrapped)
 	}
 	if g.altering() || g.Flash > 0 {
 		cv.zap(g)
@@ -166,7 +174,11 @@ func (cv *Canvas) column(h *House, px int) {
 		if cv.at.z > p.c.Floor {
 			for ; bottom >= top && float64(bottom)+0.5 > row(p.c.Floor, p.far); bottom-- {
 				t := min(p.far, max(p.near, (cv.at.z-p.c.Floor)*cv.focal/(float64(bottom)+0.5-mid)))
-				c, glow := floorTex(p.c, cv.at.x+dx*t, cv.at.y+dy*t, t/cv.scale, cv.time)
+				fx, fy := cv.at.x+dx*t, cv.at.y+dy*t
+				c, glow := floorTex(p.c, fx, fy, t/cv.scale, cv.time)
+				if cv.watch != nil && !p.c.cover() && cv.watch.watches(fx, fy) {
+					c = c.mix(colGold.mix(colRed, min(1, cv.watch.Noise*1.3)), 0.42)
+				}
 				put(bottom, c, glow, p.c, t, 1)
 			}
 		}
@@ -293,6 +305,12 @@ func (cv *Canvas) sprites(g *Game) {
 	if g.Job == 0 && g.M.State != Hide && g.M.State != Caught && g.Ride == nil {
 		all = append(all, g.M.look(cv))
 	}
+	if g.Cat != nil && !(g.Cat.State == Asleep && g.Mode == Done) {
+		all = append(all, g.Cat.look(cv, g.Time))
+		if b, ok := g.Cat.sign(g.Time); ok && g.Mode == Playing && g.small() {
+			all = append(all, b)
+		}
+	}
 	if g.Bait != nil {
 		all = append(all, billboard{at: *g.Bait, wide: 0.55, high: 0.42, art: cheeseArt, glow: 0.3})
 	}
@@ -304,6 +322,13 @@ func (cv *Canvas) sprites(g *Game) {
 	}
 	if g.Job == 0 && g.Mode == Playing && g.small() {
 		at := vec{box.x + 0.5, box.y, 3.4 + 0.3*math.Sin(g.Time*4)}
+		if g.Cat.up() && g.Ride == nil { // never mind that now
+			to := g.nearestCover()
+			at.x, at.y, at.z = to.x, to.y, 0.9+0.1*math.Sin(g.Time*8)
+			if g.hidden() {
+				at.z = -9
+			}
+		}
 		all = append(all, billboard{at: at, wide: 1.6, high: 1.9, art: arrowArt, glow: 1})
 	}
 	for i := range all {
@@ -401,8 +426,12 @@ func (cv *Canvas) zap(g *Game) {
 // show lists what there is to draw on the ants' job.
 func (a *Ants) show(cv *Canvas, g *Game) (all []billboard) {
 	all = append(all, billboard{at: vec{pile.x + 0.4, pile.y, g.H.Over(pile.x, pile.y).Floor}, wide: 2, high: 1, art: pileArt, glow: 0.3})
+	all = append(all, a.Spider.look(g.Time)...)
 	for i := range a.All {
 		n := &a.All[i]
+		if n.Eaten || n.Jarred && a.Used[n.In] {
+			continue
+		}
 		b := billboard{at: n.At, wide: 0.75, high: 0.38}
 		off := turnTo(math.Atan2(n.At.y-cv.at.y, n.At.x-cv.at.x), n.Heading)
 		step := int(n.Step*6) % 2
@@ -426,25 +455,33 @@ func (a *Ants) show(cv *Canvas, g *Game) (all []billboard) {
 		at.z += 0.3 + 0.04*math.Sin(g.Time*20)
 		all = append(all, billboard{at: at, wide: 0.6, high: 0.5, art: sugarArt, glow: 0.5})
 	}
-	if a.Baited {
-		all = append(all, billboard{at: vec{jarBack.x - 0.6, jarBack.y, 0}, wide: 0.7, high: 0.55, art: sugarArt, glow: 0.4})
+	if a.Active >= 0 {
+		all = append(all, billboard{at: traps[a.Active].at(2.9, 0), wide: 0.7, high: 0.55, art: sugarArt, glow: 0.4})
 	}
 	if g.Mode != Playing || !g.small() {
 		return all
 	}
-	// An arrow bounces over wherever you should go next.
-	at := vec{jarMouth.x - 2, jarMouth.y, 3.2}
+	// Arrows bounce over wherever you could go next.
+	point := func(at vec) {
+		at.z += 0.25 * math.Sin(g.Time*4)
+		all = append(all, billboard{at: at, wide: 1, high: 1.2, art: arrowArt, glow: 1})
+	}
 	switch {
 	case a.Sugar == Loose:
-		at = vec{a.At.x, a.At.y, a.At.z + 0.9}
-	case a.Sugar == InPile && a.jarred() < enough && a.entering() == 0:
-		at = vec{pile.x + 0.4, pile.y, 4}
-		if g.At.z < 0.2 {
-			at = vec{rampFoot.x + 1, rampFoot.y, 1.6}
+		point(vec{a.At.x, a.At.y, a.At.z + 0.9})
+	case a.Sugar == InPile && a.Active < 0 && g.At.z < 0.2:
+		point(vec{rampFoot.x + 1, rampFoot.y, 1.6})
+	case a.Sugar == InPile && a.Active < 0:
+		point(vec{pile.x + 0.4, pile.y, 4})
+	default:
+		for i := range traps {
+			if at := traps[i].at(7.2, 0); !a.Used[i] && (a.Active < 0 || a.Active == i) {
+				at.z = 3.2
+				point(at)
+			}
 		}
 	}
-	at.z += 0.25 * math.Sin(g.Time*4)
-	return append(all, billboard{at: at, wide: 1, high: 1.2, art: arrowArt, glow: 1})
+	return all
 }
 
 // carry draws the lump in your arms.
