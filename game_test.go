@@ -485,3 +485,29 @@ func TestRidingMeters(t *testing.T) {
 		}
 	}
 }
+
+func TestHatWaves(t *testing.T) {
+	g := riding(20, 9.5, west)
+	g.Ride.Next = 1e9
+	if ticks(g, 30); g.Ride.Wave < 1 {
+		t.Errorf("the hat should be up by now: %.2f", g.Ride.Wave)
+	}
+	handleKey(g, Key{Cmd: CmdAct})
+	if ticks(g, 15); g.Ride.Wave > 0 {
+		t.Errorf("holding tight takes both hands: %.2f", g.Ride.Wave)
+	}
+	// It must never hide where you are going, whatever shape the screen is.
+	for _, size := range [][2]int{{80, 36}, {100, 48}, {200, 100}, {60, 70}, {60, 90}} {
+		for i := 0; i < 60; i++ {
+			g.Ride.Wave, g.Ride.For, g.Ride.Lean = 1, float64(i)*0.05, math.Sin(float64(i))
+			cv := &Canvas{}
+			cv.Resize(size[0], size[1])
+			cv.waveHat(g, float64(size[0])/2+7*float64(size[1])/40, float64(size[1])*0.9, max(1, float64(size[1])/40))
+			for y := 0; y < size[1]*3/4; y++ {
+				if x := size[0] / 2; cv.Pix[y*size[0]+x] != (Color{}) {
+					t.Fatalf("%v: the hat covers the way ahead", size)
+				}
+			}
+		}
+	}
+}

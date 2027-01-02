@@ -87,7 +87,13 @@ var (
 	// What you see from its back. The ears are drawn apart, as they move.
 	rideHead = mirror(
 		".........gGG", ".......gGGHH", "......gGGHHH", ".....gGGHHHH", "....gGGGHHHH", "...gGGGGGHHH", "..gGGGGGGGHH",
-		"gGyoyoyGGGGG", "gGyoyoyyGGGG", "gGyyyyyyGGGG", "gGoyyyyoGGGG", "gGuuuuuGGGGG",
+		"gGGGGGGGGGGG", "gGGGGGGGGGGG", "gGGGGGGGGGGG", "gGGGGGGGGGGG", "gGGGGGGGGGGG",
+	)
+	rideHand = art("yoyoy.", "yoyoyy", "yyyyyy", "oyyyyo", "uuuuu.")
+	fistArt  = art(".yyyy.", "yoyoyy", "yoyoyy", "yyyyyy", ".uuuu.")
+	hatArt   = art(
+		"......bb...bb......", ".....bBBb.bBBb.....", ".....bBBBbBBBb.....", "....bBBBBBBBBBb....", "....bBBBBBBBBBb....",
+		"....aaaaaaaaaaa....", "xb..aaaaaaaaaaa..bx", "xBbbbbbbbbbbbbbbbBx", ".xBBBBBBBBBBBBBBBx.", "...xxxxxxxxxxxxx...",
 	)
 	rideEar = art(
 		"..ppp..", ".pgggp.", "pgggggp", "pgGGGgp", "pgGGGgp", ".pgGgp.", "..ppp..",

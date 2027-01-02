@@ -172,6 +172,7 @@ type Ride struct {
 	Veer   float64 // which way it is dodging something it ran into
 	veers  float64 // and for how much longer
 	Shake  float64
+	Wave   float64 // 1 with your hat in the air, 0 with both hands in its fur
 }
 
 const (
@@ -237,6 +238,12 @@ func (g *Game) ride(dt float64) {
 		r.Lean -= r.Lean * min(1, 3.2*dt)
 	} else {
 		r.Grip = min(1, r.Grip+dt/gripBack)
+	}
+
+	if r.Tight {
+		r.Wave = max(0, r.Wave-7*dt)
+	} else {
+		r.Wave = min(1, r.Wave+3.5*dt)
 	}
 
 	// Bucking: a hop, and a shove to one side.

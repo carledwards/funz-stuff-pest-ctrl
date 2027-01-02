@@ -383,7 +383,7 @@ func (cv *Canvas) stamp(a *Sprite, left, top, size, slope float64) {
 	}
 }
 
-// mount draws the head in front of you, its ears, and your hands in its fur.
+// mount draws the head in front of you, its ears, and a hand in its fur.
 func (cv *Canvas) mount(g *Game) {
 	r := g.Ride
 	size := max(1, float64(cv.H)/40)
@@ -401,6 +401,42 @@ func (cv *Canvas) mount(g *Game) {
 		cv.stamp(rideEar, left+x*size, ear+slope*side*6*size, size, lean)
 	}
 	cv.stamp(rideHead, left, top, size, slope)
+	cv.stamp(rideHand, left+2*size, top+(7-7*slope)*size, size, slope)
+	cv.waveHat(g, left+19*size, top+(9.5+7*slope)*size, size)
+}
+
+// waveHat draws your other arm, rodeo style: up waving a hat, or down with its
+// hand in the fur at (gripX, gripY) while you hold on tight.
+func (cv *Canvas) waveHat(g *Game, gripX, gripY, size float64) {
+	r := g.Ride
+	swing := math.Sin(r.For * 8)
+	size = max(1, min(size, float64(cv.W)/50)) // a tall screen has less room beside the head
+	// Up and out to the side, clear of where you are going.
+	upX := min(float64(cv.W)/2+(25+3*swing-4*r.Lean)*size, float64(cv.W)-7*size)
+	upY := float64(cv.H) - (19+1.5*math.Cos(r.For*16)+5*r.Hop)*size
+	k := r.Wave * r.Wave * (3 - 2*r.Wave)
+	x, y := gripX+(upX-gripX)*k, gripY+(upY-gripY)*k
+	// It comes from your shoulder, just right of the middle, and reaches outwards.
+	elbowX, elbowY := gripX+3*size+(float64(cv.W)/2+11*size-gripX-3*size)*k, float64(cv.H)+4*size
+	const steps = 40
+	for i := 0; i <= steps; i++ { // the sleeve
+		t := float64(i) / steps
+		wide := (2 + 1.2*t) * size
+		cx, cy := x+(elbowX-x)*t, y+2*size+(elbowY-y-2*size)*t
+		for py := max(0, int(cy-size)); py < min(cv.H, int(cy+size)+1); py++ {
+			for px := max(0, int(cx-wide)); px < min(cv.W, int(cx+wide)); px++ {
+				c := palette['u']
+				if float64(px) < cx-wide*0.3 {
+					c = palette['U']
+				}
+				cv.Pix[py*cv.W+px] = c
+			}
+		}
+	}
+	if k > 0.15 {
+		cv.stamp(hatArt, x-9.5*size, y-10*size, size, 0.32*swing*k)
+	}
+	cv.stamp(fistArt, x-3*size, y-2.5*size, size, 0)
 }
 
 // zap is what changing size looks like: rings closing in, or opening out.
